@@ -1,0 +1,1 @@
+ALTER TABLE "trades" ALTER COLUMN "units" SET DATA TYPE real USING "units"::real;

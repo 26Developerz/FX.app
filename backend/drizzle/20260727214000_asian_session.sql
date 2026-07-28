@@ -1,0 +1,1 @@
+ALTER TYPE "public"."market_session_enum" ADD VALUE IF NOT EXISTS 'ASIAN';

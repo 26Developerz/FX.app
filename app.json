@@ -1,0 +1,52 @@
+{
+  "expo": {
+    "name": "AlgoEdge FX",
+    "slug": "algoedge-fx",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/app-icon-imu.png",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/images/app-icon-imu.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFFFFF"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.placeholder.app",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/app-icon-imu.png",
+        "backgroundColor": "#FFFFFF"
+      },
+      "package": "com.algoedgefx.mobile",
+      "versionCode": 7
+    },
+    "web": {
+      "favicon": "./assets/images/app-icon-imu.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-router",
+      "expo-web-browser",
+      "expo-secure-store"
+    ],
+    "scheme": "algoedgefx",
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "router": {},
+      "backendUrl": "https://34-85-155-73.sslip.io",
+      "eas": {
+        "projectId": "f04bff73-72a8-49db-b8c6-0ce9a1d36f51"
+      }
+    },
+    "owner": "sam1ne"
+  }
+}
