@@ -14,6 +14,14 @@ export interface CushionedRiskLevels extends RiskLevels {
   stopDistance: number;
 }
 
+export interface PullbackRiskRules {
+  side: PositionSide;
+  entryPrice: number;
+  pullbackExtreme: number;
+  brokerMinimumStopDistance: number;
+  displayPrecision: number;
+}
+
 export interface OrderUnitRules {
   configuredUnits: number;
   minimumTradeSize: number;
@@ -275,6 +283,60 @@ export function calculateCushionedRiskLevels(
       };
 }
 
+export function calculatePullbackRiskLevels(
+  rules: PullbackRiskRules
+): CushionedRiskLevels | null {
+  const {
+    side,
+    entryPrice,
+    pullbackExtreme,
+    brokerMinimumStopDistance,
+    displayPrecision,
+  } = rules;
+  if (
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(pullbackExtreme) ||
+    pullbackExtreme <= 0 ||
+    !Number.isFinite(brokerMinimumStopDistance) ||
+    brokerMinimumStopDistance < 0 ||
+    !Number.isInteger(displayPrecision) ||
+    displayPrecision < 0 ||
+    displayPrecision > 15
+  ) {
+    throw new Error('Invalid pullback-candle risk rules');
+  }
+
+  const scale = 10 ** displayPrecision;
+  const roundedExtreme = Math.round(pullbackExtreme * scale) / scale;
+  const stopLossPrice = Number(
+    (side === 'LONG'
+      ? (roundedExtreme * scale - 1) / scale
+      : (roundedExtreme * scale + 1) / scale
+    ).toFixed(displayPrecision)
+  );
+  const stopDistance =
+    side === 'LONG'
+      ? entryPrice - stopLossPrice
+      : stopLossPrice - entryPrice;
+
+  if (stopDistance <= 0 || stopDistance < brokerMinimumStopDistance) {
+    return null;
+  }
+
+  const rewardDistance = stopDistance * 3;
+  return {
+    stopDistance,
+    stopLossPrice,
+    takeProfitPrice: Number(
+      (side === 'LONG'
+        ? entryPrice + rewardDistance
+        : entryPrice - rewardDistance
+      ).toFixed(displayPrecision)
+    ),
+  };
+}
+
 export function calculateFeeAdjustedBreakeven(
   side: PositionSide,
   entryPrice: number,
@@ -291,6 +353,48 @@ export function calculateFeeAdjustedBreakeven(
   return side === 'LONG'
     ? entryPrice * (1 + roundTripFeeRate)
     : entryPrice * (1 - roundTripFeeRate);
+}
+
+export function calculatePositiveTrailDistance(
+  side: PositionSide,
+  entryPrice: number,
+  executableExitPrice: number,
+  spreadDistance: number,
+  requestedTrailDistance: number,
+  bufferDistance: number,
+  brokerMinimumTrailDistance: number
+): number | null {
+  const distances = [
+    spreadDistance,
+    requestedTrailDistance,
+    bufferDistance,
+    brokerMinimumTrailDistance,
+  ];
+  if (
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(executableExitPrice) ||
+    executableExitPrice <= 0 ||
+    distances.some((distance) => !Number.isFinite(distance) || distance < 0)
+  ) {
+    throw new Error('Positive trailing-stop prices and distances must be valid');
+  }
+
+  const trailDistance = Math.max(
+    requestedTrailDistance,
+    brokerMinimumTrailDistance
+  );
+  if (trailDistance <= 0) {
+    throw new Error('Positive trailing-stop distance must be greater than zero');
+  }
+
+  const activationDistance = spreadDistance + trailDistance + bufferDistance;
+  const activated =
+    side === 'LONG'
+      ? executableExitPrice >= entryPrice + activationDistance
+      : executableExitPrice <= entryPrice - activationDistance;
+
+  return activated ? trailDistance : null;
 }
 
 export function calculateTightenedTrailingStop(

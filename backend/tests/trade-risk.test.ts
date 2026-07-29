@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import {
   calculateFeeAdjustedBreakeven,
+  calculatePositiveTrailDistance,
   calculateCushionedRiskLevels,
+  calculatePullbackRiskLevels,
   calculateRiskLevels,
   calculateTightenedTrailingStop,
   formatSignedUnits,
@@ -221,6 +223,48 @@ describe('broker-cushioned risk and reward', () => {
   });
 });
 
+describe('pullback-candle risk and reward', () => {
+  test('places a LONG stop one tick below the pullback low with a 1:3 target', () => {
+    const risk = calculatePullbackRiskLevels({
+      side: 'LONG',
+      entryPrice: 1.101,
+      pullbackExtreme: 1.1,
+      brokerMinimumStopDistance: 0.0005,
+      displayPrecision: 5,
+    });
+
+    expect(risk?.stopLossPrice).toBe(1.09999);
+    expect(risk?.stopDistance).toBeCloseTo(0.00101);
+    expect(risk?.takeProfitPrice).toBe(1.10403);
+  });
+
+  test('places a SHORT stop one tick above the pullback high with a 1:3 target', () => {
+    const risk = calculatePullbackRiskLevels({
+      side: 'SHORT',
+      entryPrice: 1.099,
+      pullbackExtreme: 1.1,
+      brokerMinimumStopDistance: 0.0005,
+      displayPrecision: 5,
+    });
+
+    expect(risk?.stopLossPrice).toBe(1.10001);
+    expect(risk?.stopDistance).toBeCloseTo(0.00101);
+    expect(risk?.takeProfitPrice).toBeCloseTo(1.09597);
+  });
+
+  test('rejects an exact structural stop inside the broker minimum', () => {
+    expect(
+      calculatePullbackRiskLevels({
+        side: 'LONG',
+        entryPrice: 1.1001,
+        pullbackExtreme: 1.1,
+        brokerMinimumStopDistance: 0.0005,
+        displayPrecision: 5,
+      })
+    ).toBeNull();
+  });
+});
+
 describe('fee-adjusted one-way trailing stop', () => {
   test('activates only above fee-adjusted LONG breakeven and never loosens', () => {
     expect(calculateFeeAdjustedBreakeven('LONG', 100, 0.001)).toBeCloseTo(100.1);
@@ -258,5 +302,57 @@ describe('fee-adjusted one-way trailing stop', () => {
     expect(
       calculateTightenedTrailingStop('SHORT', 100, 97, 99.9, 0.001)
     ).toBeCloseTo(97.97);
+  });
+});
+
+describe('broker-hosted positive trailing stop', () => {
+  test('activates LONG only after spread, trail, and buffer are covered', () => {
+    expect(
+      calculatePositiveTrailDistance(
+        'LONG',
+        1.1,
+        1.1019,
+        0.0002,
+        0.0015,
+        0.0003,
+        0.0005
+      )
+    ).toBeNull();
+    expect(
+      calculatePositiveTrailDistance(
+        'LONG',
+        1.1,
+        1.102,
+        0.0002,
+        0.0015,
+        0.0003,
+        0.0005
+      )
+    ).toBeCloseTo(0.0015);
+  });
+
+  test('activates SHORT symmetrically and respects the broker minimum', () => {
+    expect(
+      calculatePositiveTrailDistance(
+        'SHORT',
+        150,
+        149.8,
+        0.02,
+        0.1,
+        0.03,
+        0.25
+      )
+    ).toBeNull();
+    expect(
+      calculatePositiveTrailDistance(
+        'SHORT',
+        150,
+        149.7,
+        0.02,
+        0.1,
+        0.03,
+        0.25
+      )
+    ).toBeCloseTo(0.25);
   });
 });

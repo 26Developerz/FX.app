@@ -1,0 +1,23 @@
+[Unit]
+Description=AlgoEdge FX automatic deployment watcher
+After=network-online.target algoedgefx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=samson
+Group=samson
+WorkingDirectory=/opt/algoedgefx
+Environment=NODE_ENV=production
+Environment=DEPLOY_DEBOUNCE_MS=2000
+ExecStart=/usr/bin/node /opt/algoedgefx/frontend/deployment/algoedgefx-deploy-watch.mjs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/algoedgefx/backend /opt/algoedgefx/frontend
+
+[Install]
+WantedBy=multi-user.target

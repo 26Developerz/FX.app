@@ -57,6 +57,13 @@
       "when": 1785261600000,
       "tag": "20260728180000_fractional_trade_units",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1785288267776,
+      "tag": "20260729012427_charming_bedlam",
+      "breakpoints": true
     }
   ]
 }

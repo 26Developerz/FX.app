@@ -10,8 +10,8 @@ import {
   type StrategyCandle,
 } from './precision-entry-strategy.js';
 import {
-  calculateCushionedRiskLevels,
-  calculateTightenedTrailingStop,
+  calculatePositiveTrailDistance,
+  calculatePullbackRiskLevels,
   formatSignedUnits,
   getEntryPrice,
   getExitPrice,
@@ -25,6 +25,19 @@ import {
   type PositionSide,
 } from './trade-risk.js';
 import { saveEmergencyTradeRecord } from './trade-logger.js';
+import {
+  TradeMemory,
+  calculateMarketBehavior,
+  calculateProfitPips,
+  type HistoricalAssessment,
+  type TradeMemoryContext,
+} from './trade-memory.js';
+import {
+  calculateAverageTrueRange,
+  calculateSlippagePips,
+  isFlashSpike,
+  isHighImpactNewsImminent,
+} from './market-safety.js';
 
 interface PriceData {
   bids?: Array<{ price: string }>;
@@ -41,6 +54,7 @@ interface InstrumentSpecification {
   type: string;
   tags?: Array<{ type?: string; name?: string }>;
   displayPrecision: number;
+  pipLocation: number;
   tradeUnitsPrecision: number;
   minimumTradeSize: string;
   minimumTrailingStopDistance?: string;
@@ -64,6 +78,7 @@ interface OandaTrade {
   closeTime?: string;
   stopLossOrder?: { price?: string };
   guaranteedStopLossOrder?: { price?: string };
+  trailingStopLossOrder?: { distance?: string };
 }
 
 const RECONCILIATION_INTERVAL_MS = 5000;
@@ -79,8 +94,11 @@ const CANDLE_REFRESH_INTERVAL_MS: Record<StrategyTimeframe, number> = {
 const FIXED_ORDER_HOME_VALUE = 100;
 const PERSISTENCE_RETRY_DELAY_MS = 2000;
 const MAX_PERSISTENCE_ATTEMPTS = 10;
-const ROUND_TRIP_FEE_RATE = Number.parseFloat(
-  process.env.TRADING_ROUND_TRIP_FEE_RATE || '0'
+const TRAILING_STOP_PIPS = Number.parseFloat(
+  process.env.TRADING_TRAILING_STOP_PIPS || '15'
+);
+const TRAILING_STOP_BUFFER_PIPS = Number.parseFloat(
+  process.env.TRADING_TRAILING_STOP_BUFFER_PIPS || '3'
 );
 
 interface VolatileTradeRecord {
@@ -153,6 +171,8 @@ export class TradingEngine {
     Partial<Record<StrategyTimeframe, StrategyCandle[]>>
   >();
   private readonly strategySnapshots = new Map<string, PrecisionEntrySnapshot>();
+  private readonly tradeMemory = new TradeMemory();
+  private readonly tradeMemoryContexts = new Map<string, TradeMemoryContext>();
   private readonly lastEmittedSignalCandle = new Map<string, string>();
   private readonly candlesRefreshedAt = new Map<
     string,
@@ -200,8 +220,7 @@ export class TradingEngine {
   ): void {
     void (async () => {
       try {
-        const { takeProfit: _takeProfit, ...databaseTradeRecord } = trade;
-        await this.app.db.insert(schema.trades).values(databaseTradeRecord);
+        await this.app.db.insert(schema.trades).values(trade);
         this.removeVolatileTrade(trade);
         this.app.logger.info(
           { oandaTradeId: trade.oandaTradeId, instrument: trade.instrument, attempt },
@@ -242,6 +261,69 @@ export class TradingEngine {
   getStrategySnapshot(instrument: string): PrecisionEntrySnapshot | null {
     const snapshot = this.strategySnapshots.get(instrument);
     return snapshot ? { ...snapshot } : null;
+  }
+
+  private getTradingSession(): string {
+    const hour = new Date().getUTCHours();
+    if (hour >= 13 && hour < 16) return 'LONDON_NEW_YORK_OVERLAP';
+    if (hour >= 8 && hour < 16) return 'LONDON_SESSION';
+    if (hour >= 13 && hour < 21) return 'NEW_YORK_SESSION';
+    return 'ASIAN_SESSION';
+  }
+
+  private async approveMemoryEntry(
+    context: TradeMemoryContext,
+    support: number,
+    resistance: number
+  ): Promise<HistoricalAssessment | null> {
+    try {
+      await this.tradeMemory.updateMarketStructure(context, support, resistance);
+      const assessment = await this.tradeMemory.assess(context);
+      if (!assessment.allowed) {
+        this.app.logger.info(
+          {
+            userId: this.userId,
+            instrument: context.instrument,
+            strategy: context.strategy,
+            sampleSize: assessment.sampleSize,
+            wins: assessment.wins,
+            losses: assessment.losses,
+            historicalWinRate: assessment.winRate,
+          },
+          'Memory gate blocked precision entry'
+        );
+        return null;
+      }
+
+      const acquired = await this.tradeMemory.acquireSignalLock(context);
+      if (!acquired) {
+        this.app.logger.info(
+          {
+            userId: this.userId,
+            instrument: context.instrument,
+            strategy: context.strategy,
+          },
+          'Signal throttle blocked duplicate precision entry'
+        );
+      }
+      return acquired ? assessment : null;
+    } catch (error) {
+      const failOpen = process.env.TRADING_MEMORY_FAIL_OPEN === 'true';
+      this.app.logger.error(
+        { err: error, userId: this.userId, instrument: context.instrument, failOpen },
+        'Trading memory gate unavailable'
+      );
+      return failOpen
+        ? {
+            allowed: true,
+            sampleSize: 0,
+            wins: 0,
+            losses: 0,
+            winRate: null,
+            sizeMultiplier: 1,
+          }
+        : null;
+    }
   }
 
   private async refreshInstrumentCandles(
@@ -305,6 +387,46 @@ export class TradingEngine {
     const m15Candles = candlesByTimeframe.M15;
     if (!m1Candles || !m5Candles || !m15Candles) return;
 
+    if (await this.tradeMemory.isInstrumentFrozen(instrument)) {
+      this.app.logger.warn(
+        { userId: this.userId, instrument },
+        'Skipped instrument during emergency volatility freeze'
+      );
+      return;
+    }
+
+    const currentM1Candle = m1Candles.at(-1);
+    const previousM1Candle = m1Candles.at(-2);
+    const volatilityAtr = calculateAverageTrueRange(m1Candles);
+    const spikeMultiplier = Number.parseFloat(
+      process.env.TRADING_FLASH_SPIKE_ATR_MULTIPLIER || '2.5'
+    );
+    if (
+      currentM1Candle &&
+      previousM1Candle &&
+      volatilityAtr !== null &&
+      isFlashSpike(
+        currentM1Candle.close,
+        previousM1Candle.close,
+        volatilityAtr,
+        spikeMultiplier
+      )
+    ) {
+      await this.tradeMemory.freezeInstrument(instrument, volatilityAtr);
+      this.app.logger.warn(
+        {
+          userId: this.userId,
+          instrument,
+          currentPrice: currentM1Candle.close,
+          previousPrice: previousM1Candle.close,
+          volatilityAtr,
+          spikeMultiplier,
+        },
+        'Flash spike detected; instrument processing frozen'
+      );
+      return;
+    }
+
     const strategySnapshot = evaluatePrecisionEntry(
       m1Candles,
       m5Candles,
@@ -326,23 +448,61 @@ export class TradingEngine {
           signal: strategySnapshot.signal,
           signalCandle,
           m15Ema21: strategySnapshot.m15Ema21,
-          m15PlusDi: strategySnapshot.m15Dmi.plusDi,
-          m15MinusDi: strategySnapshot.m15Dmi.minusDi,
           m5Rsi10: strategySnapshot.m5Rsi10,
           m1Ema9: strategySnapshot.m1Ema9,
-          m1PlusDi: strategySnapshot.m1Dmi.plusDi,
-          m1MinusDi: strategySnapshot.m1Dmi.minusDi,
+          m1Ema21: strategySnapshot.m1Ema21,
+          reversalPattern: strategySnapshot.reversalPattern,
         },
         'Precision entry candidate detected'
       );
 
-      if (allowEntries) {
+      if (
+        allowEntries &&
+        strategySnapshot.pullbackCandle &&
+        strategySnapshot.pullbackExtreme !== null
+      ) {
+        if (await isHighImpactNewsImminent()) {
+          this.app.logger.warn(
+            { userId: this.userId, instrument },
+            'Skipped precision entry before imminent high-impact news'
+          );
+          return;
+        }
+        const support = Math.min(...m1Candles.map((candle) => candle.low));
+        const resistance = Math.max(...m1Candles.map((candle) => candle.high));
+        const marketBehavior = calculateMarketBehavior(
+          m15Candles.map((candle) => candle.close)
+        );
+        const memoryContext: TradeMemoryContext = {
+          instrument,
+          side: strategySnapshot.signal,
+          strategy: `${strategySnapshot.reversalPattern || 'PRECISION'}_PULLBACK`,
+          session: this.getTradingSession(),
+          marketContext: [
+            `M15 anchor ${strategySnapshot.anchorDirection || 'NONE'}`,
+            `M5 RSI ${strategySnapshot.m5Rsi10.toFixed(2)}`,
+            `M1 EMA9 ${strategySnapshot.m1Ema9}`,
+            `M1 EMA21 ${strategySnapshot.m1Ema21}`,
+          ].join(', '),
+          ...marketBehavior,
+          triggerPrice: m1Candles.at(-1)!.close,
+        };
+        const memoryAssessment = await this.approveMemoryEntry(
+          memoryContext,
+          support,
+          resistance
+        );
+        if (!memoryAssessment) return;
+
         const opened = await this.executeProtectedEntry(
           accountId,
           apiKey,
           environment,
           instrument,
-          strategySnapshot.signal
+          strategySnapshot.signal,
+          strategySnapshot.pullbackExtreme,
+          memoryContext,
+          memoryAssessment.sizeMultiplier
         );
         if (opened) this.lastEmittedSignalCandle.set(instrument, signalCandle);
       }
@@ -527,12 +687,45 @@ export class TradingEngine {
     }
   }
 
+  private async createBrokerTrailingStop(
+    accountId: string,
+    apiKey: string,
+    environment: string,
+    tradeId: string,
+    distance: number,
+    displayPrecision: number
+  ): Promise<void> {
+    const response = await callOandaApi(
+      `/accounts/${accountId}/orders`,
+      apiKey,
+      environment,
+      'POST',
+      {
+        order: {
+          type: 'TRAILING_STOP_LOSS',
+          tradeID: tradeId,
+          distance: distance.toFixed(displayPrecision),
+          timeInForce: 'GTC',
+        },
+      }
+    );
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(
+        `Failed to create trailing stop: ${response.status} ${body.slice(0, 500)}`
+      );
+    }
+  }
+
   private async executeProtectedEntry(
     accountId: string,
     apiKey: string,
     environment: string,
     instrument: string,
-    side: PositionSide
+    side: PositionSide,
+    pullbackExtreme: number,
+    memoryContext?: TradeMemoryContext,
+    memorySizeMultiplier = 1
   ): Promise<boolean> {
     if (this.volatileTradeIdsByInstrument.has(instrument)) return false;
 
@@ -617,8 +810,13 @@ export class TradingEngine {
     if (quoteToHomeConversionFactor === null) {
       throw new Error(`Missing home conversion factor for ${instrument}`);
     }
+    const useDynamicMemorySizing =
+      process.env.TRADING_MEMORY_DYNAMIC_SIZING === 'true';
+    const targetHomeValue =
+      FIXED_ORDER_HOME_VALUE *
+      (useDynamicMemorySizing ? memorySizeMultiplier : 1);
     const units = resolveFixedValueOrderUnits({
-      targetHomeValue: FIXED_ORDER_HOME_VALUE,
+      targetHomeValue,
       entryPrice: expectedEntryPrice,
       quoteToHomeConversionFactor,
       minimumTradeSize: parsedMinimumUnits,
@@ -632,7 +830,7 @@ export class TradingEngine {
           instrument,
           side,
           assetClass,
-          targetHomeValue: FIXED_ORDER_HOME_VALUE,
+          targetHomeValue,
           maximumUnits,
           maximumPositionSize,
         },
@@ -642,14 +840,28 @@ export class TradingEngine {
     }
 
     const precision = specification.displayPrecision;
-    const expectedRisk = calculateCushionedRiskLevels(
+    const expectedRisk = calculatePullbackRiskLevels({
       side,
-      expectedEntryPrice,
-      requiredMinimumStopDistance,
-      precision
-    );
+      entryPrice: expectedEntryPrice,
+      pullbackExtreme,
+      brokerMinimumStopDistance: requiredMinimumStopDistance,
+      displayPrecision: precision,
+    });
+    if (!expectedRisk) {
+      this.app.logger.info(
+        {
+          instrument,
+          side,
+          expectedEntryPrice,
+          pullbackExtreme,
+          requiredMinimumStopDistance,
+        },
+        'Skipped entry because the exact pullback stop violates broker distance rules'
+      );
+      return false;
+    }
     const protectiveStop = {
-      distance: expectedRisk.stopDistance.toFixed(precision),
+      price: expectedRisk.stopLossPrice.toFixed(precision),
       timeInForce: 'GTC',
     };
     const response = await callOandaApi(
@@ -693,12 +905,28 @@ export class TradingEngine {
       );
     }
 
-    const actualRisk = calculateCushionedRiskLevels(
+    if (memoryContext) {
+      memoryContext.actualFillPrice = fillPrice;
+      memoryContext.slippagePips = calculateSlippagePips(
+        memoryContext.triggerPrice,
+        fillPrice,
+        specification.pipLocation
+      );
+    }
+
+    const actualRisk = calculatePullbackRiskLevels({
       side,
-      fillPrice,
-      requiredMinimumStopDistance,
-      precision
-    );
+      entryPrice: fillPrice,
+      pullbackExtreme,
+      brokerMinimumStopDistance: requiredMinimumStopDistance,
+      displayPrecision: precision,
+    });
+    if (!actualRisk) {
+      await this.closeUnprotectedTrade(accountId, apiKey, environment, tradeId);
+      throw new Error(
+        `Fill price invalidated exact pullback stop distance for ${instrument}`
+      );
+    }
     try {
       await this.updateTradeProtection(
         accountId,
@@ -725,10 +953,19 @@ export class TradingEngine {
       currentPrice: fillPrice,
       stopLoss: actualRisk.stopLossPrice,
       takeProfit: actualRisk.takeProfitPrice,
-      trailingStopDistance: fillPrice * 0.01,
+      trailingStopDistance: actualRisk.stopDistance,
       pnl: 0,
       openedAt: new Date(),
     };
+    if (memoryContext) {
+      this.tradeMemoryContexts.set(tradeId, memoryContext);
+      void this.tradeMemory.rememberOpenTrade(tradeId, memoryContext).catch((error) => {
+        this.app.logger.error(
+          { err: error, tradeId, instrument },
+          'Failed to persist open trade memory context'
+        );
+      });
+    }
     this.trackVolatileTrade(tradeRecord);
     this.persistVolatileTrade(tradeRecord);
 
@@ -741,7 +978,9 @@ export class TradingEngine {
         units,
         allocatedHomeValue:
           units * expectedEntryPrice * quoteToHomeConversionFactor,
-        targetHomeValue: FIXED_ORDER_HOME_VALUE,
+        targetHomeValue,
+        memorySizeMultiplier,
+        dynamicMemorySizing: useDynamicMemorySizing,
         entryPrice: fillPrice,
         stopLossPrice: actualRisk.stopLossPrice,
         takeProfitPrice: actualRisk.takeProfitPrice,
@@ -811,6 +1050,9 @@ export class TradingEngine {
   }
 
   private async reconcileClosedTrade(
+    accountId: string,
+    apiKey: string,
+    environment: string,
     trade: typeof schema.trades.$inferSelect,
     oandaTrade: OandaTrade
   ): Promise<void> {
@@ -865,6 +1107,66 @@ export class TradingEngine {
         },
         'Reconciled closed OANDA trade'
       );
+      await this.archiveClosedTradeMemory(
+        accountId,
+        apiKey,
+        environment,
+        trade.oandaTradeId,
+        trade.instrument,
+        trade.direction,
+        trade.entryPrice,
+        Number.isFinite(parsedClosePrice) ? parsedClosePrice : trade.currentPrice,
+        realizedPnl
+      );
+    }
+  }
+
+  async archiveClosedTradeMemory(
+    accountId: string,
+    apiKey: string,
+    environment: string,
+    tradeId: string,
+    instrument: string,
+    side: PositionSide,
+    entryPrice: number,
+    closePrice: number | null,
+    realizedPnl: number
+  ): Promise<boolean> {
+    try {
+      const memoryContext =
+        this.tradeMemoryContexts.get(tradeId) ||
+        (await this.tradeMemory.getOpenTradeContext(tradeId));
+      if (!memoryContext) return false;
+      if (!closePrice || !Number.isFinite(closePrice)) {
+        throw new Error('Closed trade has no valid close price');
+      }
+      const specification = await this.getInstrumentSpecification(
+        accountId,
+        apiKey,
+        environment,
+        instrument
+      );
+      const profitPips = calculateProfitPips(
+        side,
+        entryPrice,
+        closePrice,
+        specification.pipLocation
+      );
+      await this.tradeMemory.recordOutcome(
+        tradeId,
+        memoryContext,
+        realizedPnl,
+        profitPips
+      );
+      await this.tradeMemory.forgetOpenTrade(tradeId);
+      this.tradeMemoryContexts.delete(tradeId);
+      return true;
+    } catch (error) {
+      this.app.logger.error(
+        { err: error, tradeId, instrument },
+        'Failed to record closed trade in long-term memory'
+      );
+      return false;
     }
   }
 
@@ -897,57 +1199,72 @@ export class TradingEngine {
       })
       .where(and(eq(schema.trades.id, trade.id), eq(schema.trades.status, 'open')));
 
-    const brokerStopPrice = Number.parseFloat(
-      oandaTrade.guaranteedStopLossOrder?.price ||
-        oandaTrade.stopLossOrder?.price ||
-        ''
-    );
-    const currentStopLossPrice = Number.isFinite(brokerStopPrice)
-      ? brokerStopPrice
-      : trade.stopLoss;
-    if (currentStopLossPrice === null) return;
-
-    const tightenedStop = calculateTightenedTrailingStop(
-      side,
-      trade.entryPrice,
-      currentPrice,
-      currentStopLossPrice,
-      ROUND_TRIP_FEE_RATE
-    );
-    if (tightenedStop === null) return;
-
+    if (oandaTrade.trailingStopLossOrder) return;
+    if (
+      !Number.isFinite(TRAILING_STOP_PIPS) ||
+      TRAILING_STOP_PIPS <= 0 ||
+      !Number.isFinite(TRAILING_STOP_BUFFER_PIPS) ||
+      TRAILING_STOP_BUFFER_PIPS < 0
+    ) {
+      throw new Error('Trailing-stop pip configuration must be valid');
+    }
     const specification = await this.getInstrumentSpecification(
       accountId,
       apiKey,
       environment,
       trade.instrument
     );
-    const roundedStop = Number(tightenedStop.toFixed(specification.displayPrecision));
-    const stillTightens =
-      side === 'LONG'
-        ? roundedStop > currentStopLossPrice
-        : roundedStop < currentStopLossPrice;
-    if (!stillTightens) return;
+    if (!Number.isInteger(specification.pipLocation)) {
+      throw new Error(`Invalid pip location for ${trade.instrument}`);
+    }
+    const pipUnit = 10 ** specification.pipLocation;
+    const scale = 10 ** specification.displayPrecision;
+    const roundDistanceUp = (distance: number) => Math.ceil(distance * scale) / scale;
+    const requestedTrailDistance = roundDistanceUp(TRAILING_STOP_PIPS * pipUnit);
+    const bufferDistance = roundDistanceUp(TRAILING_STOP_BUFFER_PIPS * pipUnit);
+    const spreadDistance = roundDistanceUp(quote.ask - quote.bid);
+    const parsedBrokerMinimum = Number.parseFloat(
+      specification.minimumTrailingStopDistance || '0'
+    );
+    const brokerMinimumTrailDistance = roundDistanceUp(
+      Number.isFinite(parsedBrokerMinimum) ? parsedBrokerMinimum : 0
+    );
+    const trailDistance = calculatePositiveTrailDistance(
+      side,
+      trade.entryPrice,
+      currentPrice,
+      spreadDistance,
+      requestedTrailDistance,
+      bufferDistance,
+      brokerMinimumTrailDistance
+    );
+    if (trailDistance === null) return;
 
-    await this.updateTradeProtection(
+    await this.createBrokerTrailingStop(
       accountId,
       apiKey,
       environment,
       trade.oandaTradeId,
-      specification,
-      roundedStop
+      trailDistance,
+      specification.displayPrecision
     );
     await this.app.db
       .update(schema.trades)
       .set({
-        stopLoss: roundedStop,
-        trailingStopDistance: currentPrice * 0.01,
+        trailingStopDistance: trailDistance,
       })
       .where(and(eq(schema.trades.id, trade.id), eq(schema.trades.status, 'open')));
 
     this.app.logger.info(
-      { userId: this.userId, instrument: trade.instrument, side, stopLoss: roundedStop },
-      'Tightened fee-aware trailing stop'
+      {
+        userId: this.userId,
+        instrument: trade.instrument,
+        side,
+        trailDistance,
+        spreadDistance,
+        bufferDistance,
+      },
+      'Activated broker-hosted positive trailing stop'
     );
   }
 
@@ -977,7 +1294,13 @@ export class TradingEngine {
       return;
     }
     if (oandaTrade.state === 'CLOSED') {
-      await this.reconcileClosedTrade(trade, oandaTrade);
+      await this.reconcileClosedTrade(
+        accountId,
+        apiKey,
+        environment,
+        trade,
+        oandaTrade
+      );
       return;
     }
 

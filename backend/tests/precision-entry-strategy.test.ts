@@ -36,21 +36,24 @@ function validConditions(
   direction: 'LONG' | 'SHORT'
 ): PrecisionEntryConditions {
   const isLong = direction === 'LONG';
+  const pullbackCandle: StrategyCandle = {
+    time: new Date().toISOString(),
+    open: 1,
+    high: 1.001,
+    low: 0.999,
+    close: isLong ? 1.0001 : 0.9999,
+  };
   return {
     anchorDirection: direction,
     m15Ema21: 1,
-    m15Dmi: isLong
-      ? { plusDi: 30, minusDi: 18 }
-      : { plusDi: 18, minusDi: 30 },
     m5Rsi10: isLong ? 58 : 42,
     m1Ema9: 1,
-    m1PreviousDmi: isLong
-      ? { plusDi: 19, minusDi: 20 }
-      : { plusDi: 20, minusDi: 19 },
-    m1Dmi: isLong
-      ? { plusDi: 21, minusDi: 19 }
-      : { plusDi: 19, minusDi: 21 },
+    m1Ema21: 1,
     pullbackConfirmed: true,
+    reversalDirection: direction,
+    reversalPattern: 'REJECTION',
+    pullbackCandle,
+    pullbackExtreme: isLong ? pullbackCandle.low : pullbackCandle.high,
     m1Close: isLong ? 1.0001 : 0.9999,
   };
 }
@@ -61,11 +64,11 @@ describe('selectPrecisionEntry', () => {
     expect(selectPrecisionEntry(validConditions('SHORT'))).toBe('SHORT');
   });
 
-  test('requires a fresh directional crossover and EMA pullback', () => {
+  test('requires a directional reversal candle and EMA pullback', () => {
     expect(
       selectPrecisionEntry({
         ...validConditions('LONG'),
-        m1PreviousDmi: { plusDi: 21, minusDi: 19 },
+        reversalDirection: 'SHORT',
       })
     ).toBeNull();
     expect(
@@ -76,12 +79,27 @@ describe('selectPrecisionEntry', () => {
     ).toBeNull();
   });
 
-  test('enforces the defined M5 RSI10 ranges', () => {
+  test('requires a strict close beyond EMA9', () => {
     expect(
-      selectPrecisionEntry({ ...validConditions('LONG'), m5Rsi10: 70 })
+      selectPrecisionEntry({ ...validConditions('LONG'), m1Close: 1 })
     ).toBeNull();
     expect(
-      selectPrecisionEntry({ ...validConditions('SHORT'), m5Rsi10: 30 })
+      selectPrecisionEntry({ ...validConditions('SHORT'), m1Close: 1 })
+    ).toBeNull();
+  });
+
+  test('allows strong momentum without upper or lower RSI caps', () => {
+    expect(
+      selectPrecisionEntry({ ...validConditions('LONG'), m5Rsi10: 85 })
+    ).toBe('LONG');
+    expect(
+      selectPrecisionEntry({ ...validConditions('SHORT'), m5Rsi10: 15 })
+    ).toBe('SHORT');
+    expect(
+      selectPrecisionEntry({ ...validConditions('LONG'), m5Rsi10: 50 })
+    ).toBeNull();
+    expect(
+      selectPrecisionEntry({ ...validConditions('SHORT'), m5Rsi10: 50 })
     ).toBeNull();
   });
 });
@@ -110,17 +128,89 @@ describe('precision entry filters', () => {
     expect(snapshot?.signal).toBeNull();
   });
 
-  test('rejects M5 RSI10 outside the defined LONG range', () => {
+  test('accepts overbought M5 RSI10 when price action confirms LONG', () => {
     const m1 = candlesFromCloses(
       Array.from({ length: 60 }, (_, index) => 1 + index * 0.0001)
     );
+    const previous = m1.at(-2)!;
+    m1[m1.length - 1] = {
+      ...m1.at(-1)!,
+      open: previous.close - 0.0002,
+      low: previous.close - 0.002,
+      high: previous.close + 0.0005,
+      close: previous.close + 0.0003,
+    };
     const overboughtM5 = candlesFromCloses(
       Array.from({ length: 45 }, (_, index) => 1 + index * 0.001)
     );
     const snapshot = evaluatePrecisionEntry(m1, overboughtM5, bullishAnchor());
 
     expect(snapshot?.m5Rsi10).toBe(100);
-    expect(snapshot?.signal).toBeNull();
+    expect(snapshot?.anchorDirection).toBe('LONG');
+    expect(snapshot?.reversalDirection).toBe('LONG');
+    expect(snapshot?.signal).toBe('LONG');
+  });
+
+  test('accepts a bullish engulfing candle at the M1 EMA', () => {
+    const m1 = candlesFromCloses(
+      Array.from({ length: 60 }, (_, index) => 1 + index * 0.0001)
+    );
+    const baseline = m1.at(-3)!.close;
+    m1[m1.length - 2] = {
+      ...m1.at(-2)!,
+      open: baseline + 0.0002,
+      high: baseline + 0.0003,
+      low: baseline - 0.0001,
+      close: baseline,
+    };
+    m1[m1.length - 1] = {
+      ...m1.at(-1)!,
+      open: baseline - 0.0002,
+      high: baseline + 0.0005,
+      low: baseline - 0.0003,
+      close: baseline + 0.0004,
+    };
+
+    const snapshot = evaluatePrecisionEntry(
+      m1,
+      moderateBullishMomentum(),
+      bullishAnchor()
+    );
+
+    expect(snapshot?.reversalPattern).toBe('ENGULFING');
+    expect(snapshot?.pullbackExtreme).toBe(
+      Math.min(m1.at(-2)!.low, m1.at(-1)!.low)
+    );
+    expect(snapshot?.signal).toBe('LONG');
+  });
+
+  test('accepts oversold momentum when a bearish rejection confirms SHORT', () => {
+    const m1 = candlesFromCloses(
+      Array.from({ length: 60 }, (_, index) => 2 - index * 0.0001)
+    );
+    const previous = m1.at(-2)!;
+    m1[m1.length - 1] = {
+      ...m1.at(-1)!,
+      open: previous.close + 0.0002,
+      high: previous.close + 0.002,
+      low: previous.close - 0.0005,
+      close: previous.close - 0.0003,
+    };
+    const oversoldM5 = candlesFromCloses(
+      Array.from({ length: 45 }, (_, index) => 2 - index * 0.001)
+    );
+    const bearishM15 = candlesFromCloses(
+      Array.from({ length: 60 }, (_, index) => 2 - index * 0.0005)
+    );
+
+    const snapshot = evaluatePrecisionEntry(m1, oversoldM5, bearishM15);
+
+    expect(snapshot?.m5Rsi10).toBe(0);
+    expect(snapshot?.reversalPattern).toBe('REJECTION');
+    expect(snapshot?.pullbackExtreme).toBe(
+      Math.max(m1.at(-2)!.high, m1.at(-1)!.high)
+    );
+    expect(snapshot?.signal).toBe('SHORT');
   });
 
   test('rejects malformed candles', () => {

@@ -5,11 +5,13 @@ import * as schema from '../db/schema/schema.js';
 import { TradingEngine } from '../services/trading-engine.js';
 import { updateSignalOutcome } from '../services/signal-outcomes.js';
 import { scanInstruments } from '../services/instrument-scanner.js';
+import { DEFAULT_INSTRUMENTS } from '../config/trading-instruments.js';
 import { resolveOandaCredentials } from '../config/oanda-credentials.js';
 import {
   buildSessionExport,
   writeSessionExport,
 } from '../services/session-export.js';
+import { TradeMemory, calculateProfitPips } from '../services/trade-memory.js';
 
 interface TradeListQuery {
   status?: 'open' | 'closed' | 'cancelled';
@@ -61,16 +63,62 @@ async function launchTradingEngine(
 }
 
 function parseSelectedPairs(value: string | null): string[] {
-  if (!value) return [];
+  if (!value) return [...DEFAULT_INSTRUMENTS];
 
   try {
     const parsed = JSON.parse(value);
     return Array.isArray(parsed) && parsed.every((pair) => typeof pair === 'string')
       ? parsed
-      : [];
+      : [...DEFAULT_INSTRUMENTS];
   } catch {
-    return [];
+    return [...DEFAULT_INSTRUMENTS];
   }
+}
+
+async function archiveClosedTradeWithoutEngine(
+  accountId: string,
+  apiKey: string,
+  environment: 'practice' | 'live',
+  trade: typeof schema.trades.$inferSelect,
+  closePrice: number,
+  realizedPnl: number
+): Promise<boolean> {
+  const tradeMemory = new TradeMemory();
+  const context = await tradeMemory.getOpenTradeContext(trade.oandaTradeId);
+  if (!context) return false;
+
+  const baseUrl =
+    environment === 'live'
+      ? 'https://api-fxtrade.oanda.com/v3'
+      : 'https://api-fxpractice.oanda.com/v3';
+  const response = await fetch(
+    `${baseUrl}/accounts/${accountId}/instruments?instruments=${encodeURIComponent(trade.instrument)}`,
+    { headers: { Authorization: `Bearer ${apiKey}` } }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch instrument precision: ${response.status}`);
+  }
+  const data = (await response.json()) as {
+    instruments?: Array<{ pipLocation?: number }>;
+  };
+  const pipLocation = data.instruments?.[0]?.pipLocation;
+  if (!Number.isInteger(pipLocation)) {
+    throw new Error(`Missing pip location for ${trade.instrument}`);
+  }
+
+  await tradeMemory.recordOutcome(
+    trade.oandaTradeId,
+    context,
+    realizedPnl,
+    calculateProfitPips(
+      trade.direction,
+      trade.entryPrice,
+      closePrice,
+      pipLocation
+    )
+  );
+  await tradeMemory.forgetOpenTrade(trade.oandaTradeId);
+  return true;
 }
 
 export async function registerTradingRoutes(app: App): Promise<void> {
@@ -126,12 +174,20 @@ export async function registerTradingRoutes(app: App): Promise<void> {
           });
         }
 
-        const scanResult = await scanInstruments(userId, app.db);
-        const selectedPairs = scanResult.top_pairs.map((pair) => pair.instrument);
-        app.logger.info(
-          { userId, pairCount: selectedPairs.length },
-          'Resolved all broker-supported instruments'
-        );
+        let selectedPairs: string[] = [...DEFAULT_INSTRUMENTS];
+        try {
+          const scanResult = await scanInstruments(userId, app.db);
+          selectedPairs = scanResult.top_pairs.map((pair) => pair.instrument);
+          app.logger.info(
+            { userId, pairCount: selectedPairs.length },
+            'Resolved all broker-supported instruments'
+          );
+        } catch (scanError) {
+          app.logger.warn(
+            { err: scanError, userId },
+            'Failed to scan instruments; using configured fallback instruments'
+          );
+        }
 
         let tradingSession = await app.db.query.tradingSessions.findFirst({
           where: eq(schema.tradingSessions.userId, userId),
@@ -377,10 +433,11 @@ export async function registerTradingRoutes(app: App): Promise<void> {
                     oanda_trade_id: { type: 'string' },
                     instrument: { type: 'string' },
                     direction: { type: 'string' },
-                    units: { type: 'integer' },
+                    units: { type: 'number' },
                     entry_price: { type: 'number' },
                     current_price: { type: ['number', 'null'] },
                     stop_loss: { type: ['number', 'null'] },
+                    take_profit: { type: ['number', 'null'] },
                     trailing_stop_distance: { type: ['number', 'null'] },
                     status: { type: 'string' },
                     pnl: { type: ['number', 'null'] },
@@ -435,6 +492,7 @@ export async function registerTradingRoutes(app: App): Promise<void> {
           entry_price: t.entryPrice,
           current_price: t.currentPrice,
           stop_loss: t.stopLoss,
+          take_profit: t.takeProfit,
           trailing_stop_distance: t.trailingStopDistance,
           status: t.status,
           pnl: t.pnl,
@@ -478,10 +536,11 @@ export async function registerTradingRoutes(app: App): Promise<void> {
               oanda_trade_id: { type: 'string' },
               instrument: { type: 'string' },
               direction: { type: 'string' },
-              units: { type: 'integer' },
+              units: { type: 'number' },
               entry_price: { type: 'number' },
               current_price: { type: ['number', 'null'] },
               stop_loss: { type: ['number', 'null'] },
+              take_profit: { type: ['number', 'null'] },
               trailing_stop_distance: { type: ['number', 'null'] },
               status: { type: 'string' },
               pnl: { type: ['number', 'null'] },
@@ -528,6 +587,7 @@ export async function registerTradingRoutes(app: App): Promise<void> {
           entry_price: trade.entryPrice,
           current_price: trade.currentPrice,
           stop_loss: trade.stopLoss,
+          take_profit: trade.takeProfit,
           trailing_stop_distance: trade.trailingStopDistance,
           status: trade.status,
           pnl: trade.pnl,
@@ -668,6 +728,47 @@ export async function registerTradingRoutes(app: App): Promise<void> {
               });
 
               if (!reconciled) continue;
+
+              const closePrice = Number.isFinite(parsedClosePrice)
+                ? parsedClosePrice
+                : trade.currentPrice;
+              if (closePrice) {
+                try {
+                  const engine = activeEngines.get(userId);
+                  if (engine) {
+                    await engine.archiveClosedTradeMemory(
+                      cred.accountId,
+                      cred.apiKey,
+                      cred.environment,
+                      trade.oandaTradeId,
+                      trade.instrument,
+                      trade.direction,
+                      trade.entryPrice,
+                      closePrice,
+                      realizedPnl
+                    );
+                  } else {
+                    await archiveClosedTradeWithoutEngine(
+                      cred.accountId,
+                      cred.apiKey,
+                      cred.environment,
+                      trade,
+                      closePrice,
+                      realizedPnl
+                    );
+                  }
+                } catch (error) {
+                  app.logger.error(
+                    {
+                      err: error,
+                      userId,
+                      tradeId: trade.id,
+                      oandaTradeId: trade.oandaTradeId,
+                    },
+                    'Failed to archive manually closed trade memory'
+                  );
+                }
+              }
 
               closedCount++;
             } else {

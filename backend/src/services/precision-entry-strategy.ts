@@ -8,30 +8,27 @@ export interface StrategyCandle {
 
 export type StrategyDirection = 'LONG' | 'SHORT';
 
-export interface DirectionalMovement {
-  plusDi: number;
-  minusDi: number;
-}
+export type ReversalPattern = 'REJECTION' | 'ENGULFING';
 
 export interface PrecisionEntrySnapshot {
   signal: StrategyDirection | null;
   anchorDirection: StrategyDirection | null;
   m15Ema21: number;
-  m15Dmi: DirectionalMovement;
   m5Rsi10: number;
   m1Ema9: number;
-  m1Dmi: DirectionalMovement;
-  m1PreviousDmi: DirectionalMovement;
+  m1Ema21: number;
   pullbackConfirmed: boolean;
+  reversalDirection: StrategyDirection | null;
+  reversalPattern: ReversalPattern | null;
+  pullbackCandle: StrategyCandle | null;
+  pullbackExtreme: number | null;
 }
 
 export type PrecisionEntryConditions = Omit<PrecisionEntrySnapshot, 'signal'> & {
   m1Close: number;
 };
 
-const DMI_PERIOD = 10;
 const RSI_PERIOD = 10;
-const PULLBACK_LOOKBACK = 2;
 
 function isValidCandle(candle: StrategyCandle): boolean {
   return (
@@ -86,72 +83,35 @@ function calculateRsi(candles: StrategyCandle[], period: number): number | null 
   return 100 - 100 / (1 + relativeStrength);
 }
 
-function calculateDmiSeries(
-  candles: StrategyCandle[],
-  period: number
-): DirectionalMovement[] | null {
-  if (candles.length < period + 2) return null;
-
-  const trueRanges: number[] = [];
-  const plusMovements: number[] = [];
-  const minusMovements: number[] = [];
-
-  for (let index = 1; index < candles.length; index++) {
-    const candle = candles[index];
-    const previous = candles[index - 1];
-    const upwardMove = candle.high - previous.high;
-    const downwardMove = previous.low - candle.low;
-
-    trueRanges.push(
-      Math.max(
-        candle.high - candle.low,
-        Math.abs(candle.high - previous.close),
-        Math.abs(candle.low - previous.close)
-      )
-    );
-    plusMovements.push(upwardMove > downwardMove && upwardMove > 0 ? upwardMove : 0);
-    minusMovements.push(
-      downwardMove > upwardMove && downwardMove > 0 ? downwardMove : 0
-    );
-  }
-
-  let smoothedRange = trueRanges.slice(0, period).reduce((sum, value) => sum + value, 0);
-  let smoothedPlus = plusMovements
-    .slice(0, period)
-    .reduce((sum, value) => sum + value, 0);
-  let smoothedMinus = minusMovements
-    .slice(0, period)
-    .reduce((sum, value) => sum + value, 0);
-  const series: DirectionalMovement[] = [];
-
-  const appendDmi = () => {
-    if (smoothedRange <= 0) {
-      series.push({ plusDi: 0, minusDi: 0 });
-      return;
-    }
-    series.push({
-      plusDi: (100 * smoothedPlus) / smoothedRange,
-      minusDi: (100 * smoothedMinus) / smoothedRange,
-    });
-  };
-
-  appendDmi();
-  for (let index = period; index < trueRanges.length; index++) {
-    smoothedRange =
-      smoothedRange - smoothedRange / period + trueRanges[index];
-    smoothedPlus = smoothedPlus - smoothedPlus / period + plusMovements[index];
-    smoothedMinus =
-      smoothedMinus - smoothedMinus / period + minusMovements[index];
-    appendDmi();
-  }
-
-  return series;
+function touchesEma(candle: StrategyCandle, ema: number): boolean {
+  return candle.low <= ema && candle.high >= ema;
 }
 
-function touchedEma(candles: StrategyCandle[], ema: number): boolean {
-  return candles
-    .slice(-PULLBACK_LOOKBACK)
-    .some((candle) => candle.low <= ema && candle.high >= ema);
+function detectReversal(
+  previous: StrategyCandle,
+  current: StrategyCandle
+): { direction: StrategyDirection; pattern: ReversalPattern } | null {
+  const body = Math.abs(current.close - current.open);
+  const upperWick = current.high - Math.max(current.open, current.close);
+  const lowerWick = Math.min(current.open, current.close) - current.low;
+  const bullishRejection =
+    body > 0 && lowerWick >= body * 2;
+  const bearishRejection =
+    body > 0 && upperWick >= body * 2;
+  const bullishEngulfing =
+    current.close > current.open &&
+    current.open < previous.low &&
+    current.close > previous.high;
+  const bearishEngulfing =
+    current.close < current.open &&
+    current.open > previous.high &&
+    current.close < previous.low;
+
+  if (bullishRejection) return { direction: 'LONG', pattern: 'REJECTION' };
+  if (bearishRejection) return { direction: 'SHORT', pattern: 'REJECTION' };
+  if (bullishEngulfing) return { direction: 'LONG', pattern: 'ENGULFING' };
+  if (bearishEngulfing) return { direction: 'SHORT', pattern: 'ENGULFING' };
+  return null;
 }
 
 export function selectPrecisionEntry(
@@ -161,25 +121,19 @@ export function selectPrecisionEntry(
     anchorDirection,
     m5Rsi10,
     m1Ema9,
-    m1Dmi,
-    m1PreviousDmi,
     pullbackConfirmed,
+    reversalDirection,
     m1Close,
   } = conditions;
-  const bullishCross =
-    m1PreviousDmi.plusDi <= m1PreviousDmi.minusDi &&
-    m1Dmi.plusDi > m1Dmi.minusDi;
-  const bearishCross =
-    m1PreviousDmi.minusDi <= m1PreviousDmi.plusDi &&
-    m1Dmi.minusDi > m1Dmi.plusDi;
 
   if (
     anchorDirection === 'LONG' &&
     m5Rsi10 > 50 &&
-    m5Rsi10 < 70 &&
     pullbackConfirmed &&
-    m1Close >= m1Ema9 &&
-    bullishCross
+    reversalDirection === 'LONG' &&
+    m1Close > m1Ema9 &&
+    conditions.pullbackCandle !== null &&
+    conditions.pullbackExtreme !== null
   ) {
     return 'LONG';
   }
@@ -187,10 +141,11 @@ export function selectPrecisionEntry(
   if (
     anchorDirection === 'SHORT' &&
     m5Rsi10 < 50 &&
-    m5Rsi10 > 30 &&
     pullbackConfirmed &&
-    m1Close <= m1Ema9 &&
-    bearishCross
+    reversalDirection === 'SHORT' &&
+    m1Close < m1Ema9 &&
+    conditions.pullbackCandle !== null &&
+    conditions.pullbackExtreme !== null
   ) {
     return 'SHORT';
   }
@@ -213,44 +168,70 @@ export function evaluatePrecisionEntry(
 
   const m15Ema21 = calculateEma(m15Candles, 21);
   const m1Ema9 = calculateEma(m1Candles, 9);
+  const m1Ema21 = calculateEma(m1Candles, 21);
+  const previousM1Ema9 = calculateEma(m1Candles.slice(0, -1), 9);
+  const previousM1Ema21 = calculateEma(m1Candles.slice(0, -1), 21);
   const m5Rsi10 = calculateRsi(m5Candles, RSI_PERIOD);
-  const m15DmiSeries = calculateDmiSeries(m15Candles, DMI_PERIOD);
-  const m1DmiSeries = calculateDmiSeries(m1Candles, DMI_PERIOD);
-  const m15Dmi = m15DmiSeries?.at(-1);
-  const m1Dmi = m1DmiSeries?.at(-1);
-  const m1PreviousDmi = m1DmiSeries?.at(-2);
   const m15Close = m15Candles.at(-1)?.close;
+  const previousM1Candle = m1Candles.at(-2);
+  const latestM1Candle = m1Candles.at(-1);
   const m1Close = m1Candles.at(-1)?.close;
 
   if (
     m15Ema21 === null ||
     m1Ema9 === null ||
+    m1Ema21 === null ||
+    previousM1Ema9 === null ||
+    previousM1Ema21 === null ||
     m5Rsi10 === null ||
-    !m15Dmi ||
-    !m1Dmi ||
-    !m1PreviousDmi ||
     m15Close === undefined ||
+    !previousM1Candle ||
+    !latestM1Candle ||
     m1Close === undefined
   ) {
     return null;
   }
 
   const anchorDirection: StrategyDirection | null =
-    m15Close > m15Ema21 && m15Dmi.plusDi > m15Dmi.minusDi
+    m15Close > m15Ema21
       ? 'LONG'
-      : m15Close < m15Ema21 && m15Dmi.minusDi > m15Dmi.plusDi
+      : m15Close < m15Ema21
         ? 'SHORT'
         : null;
-  const pullbackConfirmed = touchedEma(m1Candles, m1Ema9);
+  const latestPullbackConfirmed =
+    touchesEma(latestM1Candle, m1Ema9) ||
+    touchesEma(latestM1Candle, m1Ema21);
+  const previousPullbackConfirmed =
+    touchesEma(previousM1Candle, previousM1Ema9) ||
+    touchesEma(previousM1Candle, previousM1Ema21);
+  const pullbackCandle = latestPullbackConfirmed
+    ? latestM1Candle
+    : previousPullbackConfirmed
+      ? previousM1Candle
+      : null;
+  const pullbackConfirmed = pullbackCandle !== null;
+  const pullbackExtreme =
+    !pullbackConfirmed
+      ? null
+      : anchorDirection === 'LONG'
+      ? Math.min(previousM1Candle.low, latestM1Candle.low)
+      : anchorDirection === 'SHORT'
+        ? Math.max(previousM1Candle.high, latestM1Candle.high)
+        : null;
+  const reversal = pullbackConfirmed
+    ? detectReversal(previousM1Candle, latestM1Candle)
+    : null;
   const conditions: PrecisionEntryConditions = {
     anchorDirection,
     m15Ema21,
-    m15Dmi,
     m5Rsi10,
     m1Ema9,
-    m1Dmi,
-    m1PreviousDmi,
+    m1Ema21,
     pullbackConfirmed,
+    reversalDirection: reversal?.direction || null,
+    reversalPattern: reversal?.pattern || null,
+    pullbackCandle,
+    pullbackExtreme,
     m1Close,
   };
 

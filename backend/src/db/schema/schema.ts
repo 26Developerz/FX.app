@@ -121,6 +121,7 @@ export const trades = pgTable('trades', {
   entryPrice: real('entry_price').notNull(),
   currentPrice: real('current_price'),
   stopLoss: real('stop_loss'),
+  takeProfit: real('take_profit'),
   trailingStopDistance: real('trailing_stop_distance'),
   status: statusEnum('status').notNull().default('open'),
   pnl: real('pnl'),
