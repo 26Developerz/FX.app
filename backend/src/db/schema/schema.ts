@@ -369,6 +369,10 @@ export const intentReservations = pgTable(
     securityGeneration: bigint('security_generation', { mode: 'number' }).notNull().default(0),
     marketGeneration: bigint('market_generation', { mode: 'number' }).notNull().default(0),
     memoryGeneration: bigint('memory_generation', { mode: 'number' }).notNull().default(0),
+    executionOwnerId: text('execution_owner_id').notNull().default('LEGACY_PAPER_EXECUTOR'),
+    previousExecutionOwnerId: text('previous_execution_owner_id'),
+    ownershipGeneration: bigint('ownership_generation', { mode: 'number' }).notNull().default(0),
+    ownershipTransferredAt: timestamp('ownership_transferred_at', { withTimezone: true }),
     takeProfitAcknowledged: boolean('take_profit_acknowledged').notNull().default(false),
     protectiveStopAcknowledged: boolean('protective_stop_acknowledged').notNull().default(false),
     version: integer('version').notNull().default(1),
@@ -378,6 +382,32 @@ export const intentReservations = pgTable(
   (table) => ({
     identity: primaryKey({ columns: [table.accountId, table.mode, table.intentId] }),
     stateIndex: index('intent_reservations_state_idx').on(table.state, table.updatedAt),
+    ownerStateIndex: index('intent_reservations_owner_state_idx')
+      .on(table.executionOwnerId, table.state, table.updatedAt),
+  })
+);
+
+export const intentOwnershipTransfers = pgTable(
+  'intent_ownership_transfers',
+  {
+    transferId: uuid('transfer_id').primaryKey(),
+    accountId: text('account_id').notNull(),
+    mode: varchar('mode', { length: 16 }).notNull(),
+    intentId: uuid('intent_id').notNull(),
+    previousExecutionOwnerId: text('previous_execution_owner_id').notNull(),
+    executionOwnerId: text('execution_owner_id').notNull(),
+    ownershipGeneration: bigint('ownership_generation', { mode: 'number' }).notNull(),
+    stateAtTransfer: varchar('state_at_transfer', { length: 32 }).notNull(),
+    intentVersionAtTransfer: integer('intent_version_at_transfer').notNull(),
+    transferredAt: timestamp('transferred_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    identityGeneration: unique('intent_ownership_transfers_identity_unique').on(
+      table.accountId,
+      table.mode,
+      table.intentId,
+      table.ownershipGeneration
+    ),
   })
 );
 

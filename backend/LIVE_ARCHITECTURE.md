@@ -106,12 +106,16 @@ default. Ports never determine application environment or account class.
 The production transport, durable coordinator, callback aggregation, and
 cancellation primitives exist in source. They are intentionally not activated:
 
-- `IBKR_EXPECTED_ACCOUNT_CLASS=NON_LIVE`
-- `IBKR_PORT=7497`
 - `IBKR_TRADING_ENABLED=false`
 - authority migrations are not applied automatically
 - no public order-submission route exists
 - the private release capability file is not configured
 - controlled live-session transport validation is still required
 
-These are deployment gates, not additional trading environments.
+The approved transport target is a LIVE IB Gateway account; broker paper trading
+is not part of this architecture. Account class and account ID are explicit
+runtime gates and are never inferred from a port. Intent ownership cutover is a
+separate capability-protected operator action documented in
+`ops/INTENT_OWNERSHIP_CUTOVER.md`; it runs only with transmission disabled and
+does not submit orders. These are deployment gates, not additional trading
+environments.

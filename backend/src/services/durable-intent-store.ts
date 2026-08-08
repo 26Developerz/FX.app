@@ -1,4 +1,5 @@
-import { and, eq, or } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+import { and, eq, notInArray, or, sql } from 'drizzle-orm';
 import type { App } from '../index.js';
 import * as schema from '../db/schema/schema.js';
 import type {
@@ -23,6 +24,16 @@ export type IntentState =
   | 'CANCELLED'
   | 'REJECTED'
   | 'UNRESOLVED';
+
+export const LEGACY_PAPER_EXECUTION_OWNER = 'LEGACY_PAPER_EXECUTOR';
+export const LIVE_EXECUTION_OWNER = 'LIVE_EXECUTION_COORDINATOR';
+
+const TERMINAL_INTENT_STATES: readonly IntentState[] = [
+  'CLOSED',
+  'CANCELLED',
+  'REJECTED',
+  'UNRESOLVED',
+];
 
 const ALLOWED_TRANSITIONS: Readonly<Record<IntentState, ReadonlySet<IntentState>>> = {
   RESERVED: new Set(['SUBMITTING', 'CANCELLED']),
@@ -55,6 +66,10 @@ const ALLOWED_TRANSITIONS: Readonly<Record<IntentState, ReadonlySet<IntentState>
 
 export interface DurableIntentRecord extends IntentReservation {
   state: IntentState;
+  executionOwnerId: string;
+  previousExecutionOwnerId?: string;
+  ownershipGeneration: number;
+  ownershipTransferredAt?: Date;
   executionAttemptId?: string;
   brokerOrderId?: string;
   takeProfitOrderId?: string;
@@ -74,7 +89,10 @@ export function assertIntentTransition(current: IntentState, next: IntentState):
 }
 
 export class DurableIntentStore {
-  constructor(private readonly db: App['db']) {}
+  constructor(
+    private readonly db: App['db'],
+    private readonly executionOwnerId = LIVE_EXECUTION_OWNER
+  ) {}
 
   async reserve(reservation: IntentReservation): Promise<IntentReservationResult> {
     try {
@@ -82,8 +100,9 @@ export class DurableIntentStore {
         accountId: reservation.accountId,
         mode: reservation.mode,
         intentId: reservation.intentId,
-          intentPayload: reservation.intent,
-          clientRequestId: reservation.intent.clientRequestId,
+        intentPayload: reservation.intent,
+        clientRequestId: reservation.intent.clientRequestId,
+        executionOwnerId: this.executionOwnerId,
         state: 'RESERVED',
       }).onConflictDoNothing().returning({ intentId: schema.intentReservations.intentId });
       return inserted.length === 1 ? 'RESERVED' : 'DUPLICATE';
@@ -96,7 +115,8 @@ export class DurableIntentStore {
     const rows = await this.db.select().from(schema.intentReservations).where(and(
       eq(schema.intentReservations.accountId, reservation.accountId),
       eq(schema.intentReservations.mode, reservation.mode),
-      eq(schema.intentReservations.intentId, reservation.intentId)
+      eq(schema.intentReservations.intentId, reservation.intentId),
+      eq(schema.intentReservations.executionOwnerId, this.executionOwnerId)
     )).limit(1);
     const row = rows[0];
     if (!row) return undefined;
@@ -113,6 +133,14 @@ export class DurableIntentStore {
         lineage: Object.freeze({ ...row.intentPayload.lineage }),
       }),
       state: row.state as IntentState,
+      executionOwnerId: row.executionOwnerId,
+      ...(row.previousExecutionOwnerId
+        ? { previousExecutionOwnerId: row.previousExecutionOwnerId }
+        : {}),
+      ownershipGeneration: row.ownershipGeneration,
+      ...(row.ownershipTransferredAt
+        ? { ownershipTransferredAt: row.ownershipTransferredAt }
+        : {}),
       ...(row.executionAttemptId ? { executionAttemptId: row.executionAttemptId } : {}),
       ...(row.brokerOrderId ? { brokerOrderId: row.brokerOrderId } : {}),
       ...(row.takeProfitOrderId ? { takeProfitOrderId: row.takeProfitOrderId } : {}),
@@ -150,6 +178,7 @@ export class DurableIntentStore {
       eq(schema.intentReservations.accountId, record.accountId),
       eq(schema.intentReservations.mode, record.mode),
       eq(schema.intentReservations.intentId, record.intentId),
+      eq(schema.intentReservations.executionOwnerId, this.executionOwnerId),
       eq(schema.intentReservations.state, record.state),
       eq(schema.intentReservations.version, record.version)
     )).returning();
@@ -169,6 +198,7 @@ export class DurableIntentStore {
     const rows = await this.db.select().from(schema.intentReservations).where(and(
       eq(schema.intentReservations.accountId, accountId),
       eq(schema.intentReservations.mode, 'LIVE'),
+      eq(schema.intentReservations.executionOwnerId, this.executionOwnerId),
       or(
         eq(schema.intentReservations.brokerOrderId, value),
         eq(schema.intentReservations.takeProfitOrderId, value),
@@ -200,6 +230,7 @@ export class DurableIntentStore {
       eq(schema.intentReservations.accountId, record.accountId),
       eq(schema.intentReservations.mode, record.mode),
       eq(schema.intentReservations.intentId, record.intentId),
+      eq(schema.intentReservations.executionOwnerId, this.executionOwnerId),
       eq(schema.intentReservations.state, record.state),
       eq(schema.intentReservations.version, record.version)
     )).returning({ intentId: schema.intentReservations.intentId });
@@ -209,5 +240,59 @@ export class DurableIntentStore {
     const updated = await this.get(record);
     if (!updated) throw new Error('Broker fact failed to reload durable state');
     return updated;
+  }
+
+  async adoptLegacyNonTerminalIntents(accountId: string): Promise<number> {
+    if (!accountId.trim()) throw new Error('Intent ownership transfer requires an account ID');
+    if (this.executionOwnerId === LEGACY_PAPER_EXECUTION_OWNER) {
+      throw new Error('Legacy execution owner cannot adopt its own intents');
+    }
+
+    return this.db.transaction(async (transaction) => {
+      const candidates = await transaction.select({
+        intentId: schema.intentReservations.intentId,
+        state: schema.intentReservations.state,
+        version: schema.intentReservations.version,
+      }).from(schema.intentReservations).where(and(
+        eq(schema.intentReservations.accountId, accountId),
+        eq(schema.intentReservations.mode, 'LIVE'),
+        eq(schema.intentReservations.executionOwnerId, LEGACY_PAPER_EXECUTION_OWNER),
+        eq(schema.intentReservations.ownershipGeneration, 0),
+        notInArray(schema.intentReservations.state, [...TERMINAL_INTENT_STATES])
+      ));
+      if (candidates.length === 0) return 0;
+
+      const transferredAt = new Date();
+      const transferred = await transaction.update(schema.intentReservations).set({
+        previousExecutionOwnerId: LEGACY_PAPER_EXECUTION_OWNER,
+        executionOwnerId: this.executionOwnerId,
+        ownershipGeneration: sql`${schema.intentReservations.ownershipGeneration} + 1`,
+        ownershipTransferredAt: transferredAt,
+        updatedAt: transferredAt,
+      }).where(and(
+        eq(schema.intentReservations.accountId, accountId),
+        eq(schema.intentReservations.mode, 'LIVE'),
+        eq(schema.intentReservations.executionOwnerId, LEGACY_PAPER_EXECUTION_OWNER),
+        eq(schema.intentReservations.ownershipGeneration, 0),
+        notInArray(schema.intentReservations.state, [...TERMINAL_INTENT_STATES])
+      )).returning({ intentId: schema.intentReservations.intentId });
+      if (transferred.length !== candidates.length) {
+        throw new Error('Intent ownership transfer blocked by concurrent durable change');
+      }
+
+      await transaction.insert(schema.intentOwnershipTransfers).values(candidates.map((candidate) => ({
+        transferId: randomUUID(),
+        accountId,
+        mode: 'LIVE',
+        intentId: candidate.intentId,
+        previousExecutionOwnerId: LEGACY_PAPER_EXECUTION_OWNER,
+        executionOwnerId: this.executionOwnerId,
+        ownershipGeneration: 1,
+        stateAtTransfer: candidate.state,
+        intentVersionAtTransfer: candidate.version,
+        transferredAt,
+      })));
+      return transferred.length;
+    });
   }
 }

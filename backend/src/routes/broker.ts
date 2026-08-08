@@ -1,5 +1,5 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { getIBKRConfig } from '../config/ibkr-config.js';
 import { RuntimeStateManager } from '../config/runtime-state-manager.js';
@@ -435,15 +435,8 @@ function requiredPositiveLimit(name: string): number {
   return value;
 }
 
-export async function triggerReservedLiveIntent(
-  app: App,
-  intentId: string
-): Promise<void> {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-    .test(intentId)) {
-    throw new Error('RESERVED_INTENT_ID_INVALID');
-  }
-  const coordinator = new LiveExecutionCoordinator(
+function createLiveExecutionCoordinator(app: App): LiveExecutionCoordinator {
+  return new LiveExecutionCoordinator(
     new TradingEnvironmentManager(app.db),
     new DurableIntentStore(app.db),
     new DurableOpportunityLedger(app.db),
@@ -457,7 +450,29 @@ export async function triggerReservedLiveIntent(
       maxOpenOrders: requiredPositiveLimit('LIVE_MAX_OPEN_ORDERS'),
     }
   );
-  await coordinator.triggerReservedIntent(intentId);
+}
+
+export function hasIntentTransferCapability(
+  candidate: unknown,
+  configuredToken = process.env.INTENT_OWNERSHIP_TRANSFER_TOKEN
+): boolean {
+  const expected = configuredToken?.trim();
+  if (!expected || typeof candidate !== 'string') return false;
+  const actualBuffer = Buffer.from(candidate);
+  const expectedBuffer = Buffer.from(expected);
+  return actualBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(actualBuffer, expectedBuffer);
+}
+
+export async function triggerReservedLiveIntent(
+  app: App,
+  intentId: string
+): Promise<void> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    .test(intentId)) {
+    throw new Error('RESERVED_INTENT_ID_INVALID');
+  }
+  await createLiveExecutionCoordinator(app).triggerReservedIntent(intentId);
 }
 
 async function checkBrokerConnected(app: App): Promise<ConnectionCache> {
@@ -653,6 +668,34 @@ export async function registerBrokerRoutes(app: App): Promise<void> {
         orderTransmissionDisabled: true,
         antiLooseningRuleEnforced: true,
       },
+    });
+  });
+
+  app.fastify.post('/api/internal/intent-ownership/adopt', async (request, reply) => {
+    const capability = request.headers['x-intent-ownership-transfer-token'];
+    if (!hasIntentTransferCapability(capability)) {
+      return reply.status(404).send({ error: 'Not found' });
+    }
+    const body = request.body as {
+      accountId?: unknown;
+      confirmation?: unknown;
+      instrument?: unknown;
+    };
+    const config = getIBKRConfig();
+    if (
+      body?.accountId !== config.expectedLiveAccountId ||
+      body?.confirmation !== 'ADOPT LEGACY NONTERMINAL INTENTS' ||
+      typeof body?.instrument !== 'string' ||
+      !body.instrument.trim()
+    ) {
+      return reply.status(400).send({ error: 'Exact account, instrument, and confirmation are required' });
+    }
+    const adoptedCount = await createLiveExecutionCoordinator(app)
+      .adoptLegacyIntentOwnership(body.instrument.trim());
+    return reply.send({
+      accountId: config.expectedLiveAccountId,
+      adoptedCount,
+      executionOwnerId: 'LIVE_EXECUTION_COORDINATOR',
     });
   });
 

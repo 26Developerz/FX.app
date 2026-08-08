@@ -27,6 +27,7 @@ interface EnvironmentPort {
 interface IntentStorePort {
   reserve(reservation: IntentReservation): Promise<IntentReservationResult>;
   get(reservation: IntentReservationKey): Promise<DurableIntentRecord | undefined>;
+  adoptLegacyNonTerminalIntents(accountId: string): Promise<number>;
   transition(
     record: DurableIntentRecord,
     nextState: DurableIntentRecord['state'],
@@ -160,6 +161,37 @@ export class LiveExecutionCoordinator {
         submit: async (intent) => this.triggerReservedIntent(intent.intentId, now),
       },
     });
+  }
+
+  async adoptLegacyIntentOwnership(instrument: string): Promise<number> {
+    if (this.brokerConfig.tradingEnabled) {
+      throw new Error('Intent ownership transfer requires transmission to be disabled.');
+    }
+    const environmentState = await this.environmentManager.getState();
+    if (environmentState.environment !== 'LIVE' || !environmentState.liveBoundaryCrossed) {
+      throw new Error('Intent ownership transfer requires the irreversible LIVE boundary.');
+    }
+    const accountId = this.brokerConfig.expectedLiveAccountId ?? '';
+    const brokerState = this.brokerClient.getBrokerState(instrument);
+    if (
+      !accountId ||
+      this.brokerConfig.expectedAccountClass !== 'LIVE' ||
+      brokerState.connectedAccountId !== accountId ||
+      brokerState.accountClass !== 'LIVE'
+    ) {
+      throw new Error('Intent ownership transfer requires the approved LIVE account.');
+    }
+    if (
+      brokerState.unresolvedOpenOrderMismatch ||
+      brokerState.unresolvedCallbackGaps ||
+      brokerState.positionsReconciliationEpoch !== brokerState.reconciliationEpoch ||
+      brokerState.openOrdersReconciliationEpoch !== brokerState.reconciliationEpoch ||
+      !brokerState.nextValidIdSynchronized ||
+      !brokerState.cancellationPathHealthy
+    ) {
+      throw new Error('Intent ownership transfer requires complete broker reconciliation.');
+    }
+    return this.intentStore.adoptLegacyNonTerminalIntents(accountId);
   }
 
   async triggerReservedIntent(intentId: string, now = new Date()): Promise<BrokerSubmissionResult> {

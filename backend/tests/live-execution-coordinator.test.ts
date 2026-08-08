@@ -61,6 +61,7 @@ describe('LiveExecutionCoordinator', () => {
       {
         async reserve() { return 'RESERVED'; },
         async get() { return undefined; },
+        async adoptLegacyNonTerminalIntents() { throw new Error('not called'); },
         async transition() { throw new Error('not called'); },
       },
       {
@@ -141,6 +142,7 @@ describe('LiveExecutionCoordinator', () => {
           return 'RESERVED';
         },
         async get() { return record; },
+        async adoptLegacyNonTerminalIntents() { throw new Error('not called'); },
         async transition(current, nextState, identifiers = {}) {
           transitions.push(`${current.state}->${nextState}`);
           record = {
@@ -205,5 +207,78 @@ describe('LiveExecutionCoordinator', () => {
       'WORKING->EXIT_PROTECTION_CONFIRMED',
     ]);
     expect(events).toEqual(['LIVE_SUBMISSION_REQUESTED', 'LIVE_SUBMISSION_ACKNOWLEDGED']);
+  });
+
+  test('adopts legacy nonterminal intents only after reconciled disabled transfer', async () => {
+    let adoptedAccountId = '';
+    let submissions = 0;
+    const reconciledState: BrokerState = {
+      ...brokerState,
+      connectedAccountId: 'U-LIVE',
+      accountClass: 'LIVE',
+      unresolvedOpenOrderMismatch: false,
+      positionsReconciliationEpoch: 'epoch-1',
+      openOrdersReconciliationEpoch: 'epoch-1',
+      unresolvedCallbackGaps: false,
+      nextValidIdSynchronized: true,
+      cancellationPathHealthy: true,
+    };
+    const coordinator = new LiveExecutionCoordinator(
+      { async getState() { return { environment: 'LIVE', liveBoundaryCrossed: true, liveAuthority: 0 }; } },
+      {
+        async reserve() { throw new Error('not called'); },
+        async get() { throw new Error('not called'); },
+        async adoptLegacyNonTerminalIntents(accountId) {
+          adoptedAccountId = accountId;
+          return 3;
+        },
+        async transition() { throw new Error('not called'); },
+      },
+      {} as never,
+      {
+        getBrokerState() { return reconciledState; },
+        async submitBracket() {
+          submissions += 1;
+          throw new Error('not called');
+        },
+      },
+      {
+        ...disabledConfig,
+        expectedAccountClass: 'LIVE',
+        expectedLiveAccountId: 'U-LIVE',
+      },
+      {} as never,
+      {} as never
+    );
+
+    expect(await coordinator.adoptLegacyIntentOwnership('EUR/USD')).toBe(3);
+    expect(adoptedAccountId).toBe('U-LIVE');
+    expect(submissions).toBe(0);
+  });
+
+  test('blocks ownership adoption before broker reconciliation', async () => {
+    let adoptionCalls = 0;
+    const coordinator = new LiveExecutionCoordinator(
+      { async getState() { return { environment: 'LIVE', liveBoundaryCrossed: true, liveAuthority: 0 }; } },
+      {
+        async reserve() { throw new Error('not called'); },
+        async get() { throw new Error('not called'); },
+        async adoptLegacyNonTerminalIntents() { adoptionCalls += 1; return 1; },
+        async transition() { throw new Error('not called'); },
+      },
+      {} as never,
+      { getBrokerState() { return brokerState; }, async submitBracket() { throw new Error('not called'); } },
+      {
+        ...disabledConfig,
+        expectedAccountClass: 'LIVE',
+        expectedLiveAccountId: 'U-LIVE',
+      },
+      {} as never,
+      {} as never
+    );
+
+    expect(coordinator.adoptLegacyIntentOwnership('EUR/USD'))
+      .rejects.toThrow('approved LIVE account');
+    expect(adoptionCalls).toBe(0);
   });
 });
