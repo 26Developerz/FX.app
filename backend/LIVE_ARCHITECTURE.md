@@ -117,5 +117,7 @@ is not part of this architecture. Account class and account ID are explicit
 runtime gates and are never inferred from a port. Intent ownership cutover is a
 separate capability-protected operator action documented in
 `ops/INTENT_OWNERSHIP_CUTOVER.md`; it runs only with transmission disabled and
-does not submit orders. These are deployment gates, not additional trading
-environments.
+does not submit orders. PGlite-to-PostgreSQL takeover is separately gated by
+`ops/PGLITE_TO_POSTGRESQL_TAKEOVER.md`; PGlite remains rollback authority until
+catalog, row, sequence, and execution-owner parity is proven offline. These are
+deployment gates, not additional trading environments.

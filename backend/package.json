@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "esbuild src/index.ts src/scripts/database-maintenance.ts src/scripts/archive-executions.ts src/scripts/upload-archives.ts src/scripts/check-vm-pressure.ts src/scripts/validate-strategy-activation.ts src/scripts/backfill-market-state-memory.ts src/workers/chroma-pre-calc-worker.ts src/workers/chroma-mentor-worker.ts --bundle --outbase=src --outdir=dist --platform=node --target=node20 --format=esm --packages=external --sourcemap",
+    "build": "esbuild src/index.ts src/scripts/database-maintenance.ts src/scripts/archive-executions.ts src/scripts/upload-archives.ts src/scripts/check-vm-pressure.ts src/scripts/validate-strategy-activation.ts src/scripts/validate-database-takeover.ts src/scripts/backfill-market-state-memory.ts src/workers/chroma-pre-calc-worker.ts src/workers/chroma-mentor-worker.ts --bundle --outbase=src --outdir=dist --platform=node --target=node20 --format=esm --packages=external --sourcemap",
     "chroma:init": "tsx src/scripts/init-production-chroma.ts",
     "typecheck": "tsc --noEmit",
     "start": "node --import @specific-dev/framework/telemetry dist/index.js",
@@ -16,6 +16,7 @@
     "archive:upload": "tsx src/scripts/upload-archives.ts",
     "vm:pressure": "tsx src/scripts/check-vm-pressure.ts",
     "strategy:validate-activation": "tsx src/scripts/validate-strategy-activation.ts",
+    "db:validate-takeover": "tsx src/scripts/validate-database-takeover.ts",
     "strategy:backfill-memory": "tsx src/scripts/backfill-market-state-memory.ts",
     "worker:chroma-precalc": "tsx src/workers/chroma-pre-calc-worker.ts",
     "worker:chroma-mentor": "tsx src/workers/chroma-mentor-worker.ts",
