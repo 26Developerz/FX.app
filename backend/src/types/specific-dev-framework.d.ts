@@ -12,7 +12,7 @@ declare module '@specific-dev/framework' {
     };
     db: any;
     logger: FastifyInstance['log'];
-    withAuth(): void;
+    withAuth(options?: { trustedOrigins?: string[] }): void;
     requireAuth(): (
       request: FastifyRequest,
       reply: FastifyReply

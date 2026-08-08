@@ -5,11 +5,20 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "esbuild src/index.ts --bundle --outdir=dist --platform=node --target=node20 --format=esm --packages=external --sourcemap",
+    "build": "esbuild src/index.ts src/scripts/database-maintenance.ts src/scripts/archive-executions.ts src/scripts/upload-archives.ts src/scripts/check-vm-pressure.ts src/scripts/validate-strategy-activation.ts src/scripts/backfill-market-state-memory.ts src/workers/chroma-pre-calc-worker.ts src/workers/chroma-mentor-worker.ts --bundle --outbase=src --outdir=dist --platform=node --target=node20 --format=esm --packages=external --sourcemap",
+    "chroma:init": "tsx src/scripts/init-production-chroma.ts",
     "typecheck": "tsc --noEmit",
     "start": "node --import @specific-dev/framework/telemetry dist/index.js",
     "db:generate": "tsx node_modules/drizzle-kit/bin.cjs generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:maintain": "tsx src/scripts/database-maintenance.ts",
+    "db:archive": "tsx src/scripts/archive-executions.ts",
+    "archive:upload": "tsx src/scripts/upload-archives.ts",
+    "vm:pressure": "tsx src/scripts/check-vm-pressure.ts",
+    "strategy:validate-activation": "tsx src/scripts/validate-strategy-activation.ts",
+    "strategy:backfill-memory": "tsx src/scripts/backfill-market-state-memory.ts",
+    "worker:chroma-precalc": "tsx src/workers/chroma-pre-calc-worker.ts",
+    "worker:chroma-mentor": "tsx src/workers/chroma-mentor-worker.ts",
     "db:push": "npm run db:generate && npm run db:migrate"
   },
   "dependencies": {
@@ -17,13 +26,17 @@
     "@fastify/aws-lambda": "6.1.1",
     "@fastify/multipart": "9.3.0",
     "@fastify/swagger": "9.6.1",
-    "@neondatabase/serverless": "1.0.2",
     "@fastify/websocket": "11.2.0",
+    "@google-cloud/storage": "7.21.0",
+    "@neondatabase/serverless": "1.0.2",
     "@specific-dev/framework": "1.34.4",
-    "better-auth": "1.4.5",
+    "@stoqey/ib": "1.6.5",
+    "better-auth": "1.6.26",
     "commander": "12.1.0",
-    "drizzle-orm": "0.44.7",
-    "fastify": "5.7.1",
+    "dotenv": "17.4.2",
+    "drizzle-orm": "0.45.2",
+    "fastify": "5.11.2",
+    "node-cron": "4.6.0",
     "pino-pretty": "13.1.3",
     "postgres": "3.4.9"
   },
@@ -33,5 +46,17 @@
     "esbuild": "0.28.0",
     "tsx": "4.22.4",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@opentelemetry/propagator-jaeger": "2.9.0",
+    "better-auth": "1.6.26",
+    "brace-expansion": "2.1.4",
+    "drizzle-orm": "0.45.2",
+    "fast-uri": "3.1.5",
+    "fast-xml-parser": "5.5.6",
+    "fastify": "5.11.2",
+    "find-my-way": "9.7.0",
+    "linkify-it": "5.0.2",
+    "nodemailer": "9.0.1"
   }
 }

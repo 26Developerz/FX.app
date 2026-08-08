@@ -1,8 +1,10 @@
 node_modules
 dist
-.env
+.env*
+!.env*.example
 *.db
 *.db-shm
 *.db-wal
 pglite-data
 emergency-trades.jsonl
+historical_archives/

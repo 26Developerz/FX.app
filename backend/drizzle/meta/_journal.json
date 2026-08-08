@@ -12,57 +12,57 @@
     {
       "idx": 1,
       "version": "7",
-      "when": 1782951388108,
-      "tag": "20260702001628_striped_captain_flint",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1785121200000,
-      "tag": "20260727030000_signal_history",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "7",
-      "when": 1785124800000,
-      "tag": "20260727040000_session_metrics",
-      "breakpoints": true
-    },
-    {
-      "idx": 4,
-      "version": "7",
-      "when": 1785128400000,
-      "tag": "20260727050000_crypto_session",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "7",
-      "when": 1785188400000,
-      "tag": "20260727214000_asian_session",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "7",
       "when": 1785247116471,
       "tag": "20260728135836_universal_trade_direction",
       "breakpoints": true
     },
     {
-      "idx": 7,
+      "idx": 2,
       "version": "7",
       "when": 1785261600000,
       "tag": "20260728180000_fractional_trade_units",
       "breakpoints": true
     },
     {
+      "idx": 3,
+      "version": "7",
+      "when": 1785459600000,
+      "tag": "20260731010000_broker_neutral_names",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1785463200000,
+      "tag": "20260731020000_ibkr_execution_memory",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1785466800000,
+      "tag": "20260731030000_remove_legacy_trading_logic",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1785470400000,
+      "tag": "20260731040000_pattern_outcomes",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1785632400000,
+      "tag": "20260802010000_counterfactual_history",
+      "breakpoints": true
+    },
+    {
       "idx": 8,
       "version": "7",
-      "when": 1785288267776,
-      "tag": "20260729012427_charming_bedlam",
+      "when": 1785636000000,
+      "tag": "20260802020000_durable_pattern_signatures",
       "breakpoints": true
     }
   ]

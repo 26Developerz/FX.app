@@ -1,6 +1,6 @@
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { PositionSide } from './trade-risk.js';
+type PositionSide = 'LONG' | 'SHORT';
 
 export interface SessionExportTrade {
   id: string;

@@ -4,7 +4,6 @@ import { api, authenticatedApi, signUpTestUser, expectStatus, connectWebSocket, 
 describe("API Integration Tests", () => {
   let authToken: string;
   let userId: string;
-  let oandaCredentialsSaved = false;
 
   // ==================== Auth Setup ====================
   test("Sign up test user", async () => {
@@ -15,160 +14,34 @@ describe("API Integration Tests", () => {
     expect(userId).toBeDefined();
   });
 
-  // ==================== OANDA Credentials ====================
-  test("Save OANDA credentials", async () => {
-    const res = await authenticatedApi("/api/oanda/credentials", authToken, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: "test-key-12345",
-        account_id: "acc-123456",
-        environment: "practice",
-      }),
-    });
-    await expectStatus(res, 201, 400, 502);
-    if (res.status === 201) {
-      const data = await res.json();
-      expect(data.id).toBeDefined();
-      expect(data.account_id).toBe("acc-123456");
-      expect(data.api_key_masked).toBeDefined();
-      expect(data.environment).toBe("practice");
-      expect(data.is_active).toBeDefined();
-      expect(data.authenticated).toBe(true);
-      expect(data.balance).toBeDefined();
-      expect(data.currency).toBeDefined();
-      expect(data.created_at).toBeDefined();
-      oandaCredentialsSaved = true;
-    }
+  // ==================== Broker Migration ====================
+  test("Broker endpoints remain unavailable until provisioning completes", async () => {
+    const res = await authenticatedApi("/api/broker/credentials", authToken);
+    await expectStatus(res, 503);
   });
 
-  test("Get OANDA credentials", async () => {
-    const res = await authenticatedApi("/api/oanda/credentials", authToken);
-    await expectStatus(res, oandaCredentialsSaved ? 200 : 404);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.id).toBeDefined();
-      expect(data.account_id).toBe("acc-123456");
-      expect(data.api_key_masked).toBeDefined();
-      expect(data.environment).toBe("practice");
-      expect(data.is_active).toBeDefined();
-    }
-  });
-
-  test("Get OANDA credentials without auth should fail", async () => {
-    const res = await api("/api/oanda/credentials");
+  test("Broker endpoints without auth should fail", async () => {
+    const res = await api("/api/broker/credentials");
     await expectStatus(res, 401);
   });
 
-  test("Save OANDA credentials without auth should fail", async () => {
-    const res = await api("/api/oanda/credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: "test-key",
-        account_id: "acc-123",
-        environment: "practice",
-      }),
-    });
-    await expectStatus(res, 401);
+  test("Gateway health reports authenticated infrastructure state", async () => {
+    const res = await authenticatedApi("/api/gateway-health", authToken);
+    await expectStatus(res, 200);
+    const data = await res.json();
+    expect(data.nodeIdentifier).toBe("samsonmutuafx");
+    expect(["CONNECTED", "DISCONNECTED"]).toContain(
+      data.brokerInfrastructure.socketStatus
+    );
+    expect(data.brokerInfrastructure.targetZoneHub).toContain("Secaucus, New Jersey");
+    expect(data.architectureGuardrails.oneMinuteRequestsBlocked).toBe(true);
+    expect(data.architectureGuardrails.postgresWritesDeferred).toBe(true);
+    expect(data.architectureGuardrails.orderTransmissionDisabled).toBe(true);
+    expect(data.architectureGuardrails.antiLooseningRuleEnforced).toBe(true);
   });
 
-  // ==================== OANDA Account ====================
-  test("Get OANDA account summary", async () => {
-    const res = await authenticatedApi("/api/oanda/account", authToken);
-    // May return 502 if OANDA API is unavailable, or 404 if credentials not found
-    await expectStatus(res, 200, 401, 404, 502);
-  });
-
-  test("Get OANDA account summary without auth should fail", async () => {
-    const res = await api("/api/oanda/account");
-    await expectStatus(res, 401);
-  });
-
-  // ==================== OANDA Prices ====================
-  test("Get OANDA prices", async () => {
-    const res = await authenticatedApi("/api/oanda/prices", authToken);
-    // May return 502 if OANDA API is unavailable, or 404 if credentials not found
-    await expectStatus(res, 200, 401, 404, 502);
-  });
-
-  test("Get OANDA prices without auth should fail", async () => {
-    const res = await api("/api/oanda/prices");
-    await expectStatus(res, 401);
-  });
-
-  // ==================== OANDA Instruments ====================
-  test("Scan OANDA instruments", async () => {
-    const res = await authenticatedApi("/api/oanda/instruments", authToken);
-    // May return 502 if OANDA API is unavailable, or 400 on validation errors
-    await expectStatus(res, 200, 400, 401, 502);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.top_pairs).toBeDefined();
-      expect(Array.isArray(data.top_pairs)).toBe(true);
-      expect(data.scanned_count).toBeDefined();
-    }
-  });
-
-  test("Scan OANDA instruments without auth should fail", async () => {
-    const res = await api("/api/oanda/instruments");
-    await expectStatus(res, 401);
-  });
-
-  // ==================== Trading Session Management ====================
-  test("Start trading session", async () => {
-    const res = await authenticatedApi("/api/trading/start", authToken, {
-      method: "POST",
-    });
-    await expectStatus(res, 200, 401, 404);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.id).toBeDefined();
-      expect(data.is_running).toBeDefined();
-      expect(data.started_at).toBeDefined();
-    }
-  });
-
-  test("Start trading session without auth should fail", async () => {
-    const res = await api("/api/trading/start", {
-      method: "POST",
-    });
-    await expectStatus(res, 401);
-  });
-
-  test("Get trading session status", async () => {
-    const res = await authenticatedApi("/api/trading/status", authToken);
-    await expectStatus(res, 200, 401, 404);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.id).toBeDefined();
-      expect(data.is_running).toBeDefined();
-      expect(data.started_at).toBeDefined();
-    }
-  });
-
-  test("Get trading session status without auth should fail", async () => {
-    const res = await api("/api/trading/status");
-    await expectStatus(res, 401);
-  });
-
-  test("Stop trading session", async () => {
-    const res = await authenticatedApi("/api/trading/stop", authToken, {
-      method: "POST",
-    });
-    await expectStatus(res, 200, 401);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.id).toBeDefined();
-      expect(data.is_running).toBeDefined();
-      expect(data.stopped_at).toBeDefined();
-    }
-  });
-
-  test("Stop trading session without auth should fail", async () => {
-    const res = await api("/api/trading/stop", {
-      method: "POST",
-    });
+  test("Gateway health requires authentication", async () => {
+    const res = await api("/api/gateway-health");
     await expectStatus(res, 401);
   });
 
@@ -214,39 +87,4 @@ describe("API Integration Tests", () => {
     await expectStatus(res, 401);
   });
 
-  // ==================== Close All Trades ====================
-  test("Close all trades", async () => {
-    const res = await authenticatedApi("/api/trading/close-all", authToken, {
-      method: "POST",
-    });
-    await expectStatus(res, 200, 401, 404);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.closed_count).toBeDefined();
-      expect(typeof data.closed_count).toBe("number");
-    }
-  });
-
-  test("Close all trades without auth should fail", async () => {
-    const res = await api("/api/trading/close-all", {
-      method: "POST",
-    });
-    await expectStatus(res, 401);
-  });
-
-  // ==================== Engine Pairs ====================
-  test("Get current trading session selected pairs", async () => {
-    const res = await authenticatedApi("/api/engine/pairs", authToken);
-    await expectStatus(res, 200, 401);
-    if (res.status === 200) {
-      const data = await res.json();
-      expect(data.pairs).toBeDefined();
-      expect(Array.isArray(data.pairs)).toBe(true);
-    }
-  });
-
-  test("Get current trading session selected pairs without auth should fail", async () => {
-    const res = await api("/api/engine/pairs");
-    await expectStatus(res, 401);
-  });
 });

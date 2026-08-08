@@ -23,6 +23,10 @@ function getOrGenerateKey(): Buffer {
     }
   }
 
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FERNET_KEY must be configured in production');
+  }
+
   // Generate new key
   encryptionKey = randomBytes(KEY_SIZE);
   console.warn(
